@@ -1,0 +1,37 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! Order lifecycle, fill application and the settlement/redemption family,
+//! moved verbatim from `service.rs` (pure code motion, no logic edits):
+//! placement bookkeeping (place/confirm/reject), fill projection into the
+//! ledger and position book, the pending-close exit-reason table, the
+//! close-credential unwind journal, market resolution → redemption/merge
+//! plumbing, the expiry sweeps and the dry settlement ladder.
+
+use crate::model::*;
+use crate::ome::{FillDelta, FillOutcome, LateFill, SubmitParams};
+use crate::position::OpenParams;
+use crate::schema::Event;
+use crate::settlement::{SETTLEMENT_EXIT_REASON, UNVERIFIED_EXPIRY_EXIT_REASON, booking_for};
+use crate::sim::{Book, rests_on_book};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::HashSet;
+
+use super::config::COUNTER_DECISIVE_HIGH;
+use super::config::EXIT_REASON_TABLE_MAX;
+use super::helpers::{
+    BENIGN_CLOSE_DIVERGENCE_ATTEMPTS, FREEZE_ON_REJECTS, MAX_PLACE_ATTEMPTS,
+    close_book_miss_backoff_ms, dec_json, escalation_delay_ms, is_close_intent,
+    is_position_already_gone, reject_backoff_ms, strategy_acc_key,
+};
+use super::{CloseCredential, CloseCredentialLine, Core, parse_direction};
+
+mod closing;
+mod fallback;
+mod orders;
+mod settlement;
+
+// #186: `ORDERS_DEFAULT_LIMIT` is the wire handler's bound; the two pure page
+// helpers below it back the pagination tests, so they are test-only here.
+pub(crate) use orders::ORDERS_DEFAULT_LIMIT;
+#[cfg(test)]
+pub(crate) use orders::{orders_page_keeps, orders_page_window};

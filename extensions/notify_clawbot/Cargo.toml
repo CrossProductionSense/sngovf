@@ -1,0 +1,13 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "blitzkrieg-notify-clawbot"
+version.workspace = true
+edition = "2024"
+description = "Official Weixin ClawBot (iLink Bot) notification plugin for BlitzkriegBot."
+
+[dependencies]
+base64 = "0.23"
+blitzkrieg-bk-contract = { path = "../../core/bk_contract" }
+reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls", "socks"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

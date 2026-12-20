@@ -1,0 +1,37 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "blitzkrieg-ui-kit"
+version.workspace = true
+edition = "2021"
+description = "Blitzkrieg UI Kit: a pure presentation layer over the Rust core's UDS JSON-RPC. Shared data model + IPC client + event bus, with web / TUI / app adapters. Holds NO trading logic."
+
+[lib]
+name = "blitzkrieg_ui_kit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ui_kit_web"
+path = "src/bin/web.rs"
+
+[[bin]]
+name = "ui_kit_app"
+path = "src/bin/app.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Issue #842 (lane A): the UI's wire DTOs converge on the frozen contract
+# crate. `blitzkrieg-bk-contract` is the #840 leaf (serde/serde_json/
+# rust_decimal only, no internal dependency, no I/O) — the market-plugin
+# boundary types (NetCheckReport/SelfCheckReport/…) are defined ONCE there and
+# re-exported here, so a panel and the kernel cannot drift apart the way the
+# hand-mirrored `*View` structs did. Still NO blitzkrieg_core dependency: the
+# kit remains a replaceable presentation layer.
+blitzkrieg-bk-contract = { path = "../../core/bk_contract" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "io-util", "net", "time"] }
+# #460: credential comparison must be constant-time by construction, not by
+# hand-rolled XOR folklore. `subtle` is the ecosystem's audited primitive.
+subtle = { version = "2.6", default-features = false }
+
+[dev-dependencies]
+serde_json = { workspace = true }

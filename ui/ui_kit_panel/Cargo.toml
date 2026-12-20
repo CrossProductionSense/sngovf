@@ -1,0 +1,35 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "blitzkrieg-ui-panel"
+version.workspace = true
+edition = "2021"
+description = "Blitzkrieg interactive terminal panel: ratatui + crossterm + tokio over the UI Kit's core data layer. Presentation + command dispatch only — no trading logic."
+
+[lib]
+name = "blitzkrieg_ui_panel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ui_kit_panel"
+path = "src/main.rs"
+
+[[bin]]
+name = "blitzkrieg"
+path = "src/bin/blitzkrieg.rs"
+
+[dependencies]
+blitzkrieg-ui-kit = { path = "../ui_kit" }
+# Launcher stamps itself (VERSIONING.md §3.4): `blitzkrieg version` must answer
+# without a running kernel.
+blitzkrieg-build-info = { path = "../../core/build_info" }
+# Update-asset verification (VERSIONING.md §7.5): already in the tree via the
+# market extension — a named edge, not a new tree (P26).
+sha2 = "0.10"
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "io-util", "net", "signal"] }
+libc = { workspace = true }
+# E25 (#331): the Decisions tab renders the audit tail as raw JSON rows — the
+# crate is already in the workspace (every UI layer decodes the core's JSON),
+# this only names the edge. No new crate enters the tree.
+serde_json = { workspace = true }

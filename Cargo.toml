@@ -1,0 +1,87 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# Cargo workspace: the generic core plus official market extensions.
+# The core (core/blitzkrieg_core) must NOT depend on any specific market SDK or
+# extension crate; concrete markets live under extensions/* and are linked ONLY
+# by the composition root (core/blitzkrieg_launcher, #841).
+[workspace]
+resolver = "2"
+members = [
+    "core/build_support", # 构建期注入逻辑（build.rs 专用，VERSIONING.md §3.2）
+    "core/build_info", # 运行期构建常量的唯一出口（BUILD_INFO）
+    "core/market_api",
+    "core/bk_contract", # #840 Wave 1: canonical market-plugin contract (leaf: serde/serde_json/rust_decimal only)
+    "core/data_model", # #648 C: 叶子数据合同（DataEvent 流分类 + 回读层）——内核与离线拉取器共享
+    "core/blitzkrieg_core",
+    # #841: the external composition root — the ONLY member that links the
+    # concrete market extensions and produces the `blitzkrieg-core` binary.
+    "core/blitzkrieg_launcher",
+    "extensions/polymarket",
+    "extensions/chainlink",
+    "extensions/binance_spot",
+    "extensions/kalshi",
+    "extensions/predictfun",
+    "extensions/polysimulator",
+    "extensions/notify_telegram",
+    "extensions/notify_clawbot",
+    "extensions/onchain_pull", # #648 C: #352 on-chain 拉取器与聪明钱逆向分析插件（实现 ToolPlugin 契约）
+    "extensions/strategy_miner", # 独立策略挖掘引擎插件：语料画像 + 进化基因组 + Lua 签名生成 + Stone 回测验证 + 影子进化/智能交易 IPC 闭环
+    "user_layer/strategy_api",
+    "user_layer/strategy_logic",
+    "user_layer/parity_logic",
+    # Wave 0 (#329): the Lua sandbox host — an intentionally empty crate whose
+    # ONLY job in 0.3 Wave 0 is to pin mlua in Cargo.lock exactly once, so no
+    # Epic has to edit the shared lock (§14.0). The sandbox itself is E30.
+    "user_layer/lua_runtime",
+    "ui/ui_kit",
+    "ui/ui_kit_panel",
+]
+# user_layer/strategies and user_layer/parity_strategy are SEPARATE nested
+# workspaces (each has [workspace]) that build example/test cdylibs —
+# intentionally excluded so they carry their own Cargo.lock like a real external
+# strategy author would.
+exclude = ["user_layer/strategies", "user_layer/parity_strategy", "user_layer/examples", "ui/webapp/src-tauri"]
+
+# ── 版本单事实来源（VERSIONING.md §3）────────────────────────────────────────
+# 这是全仓库唯一人工编辑的版本号。任何 crate 都不得再写死 version（用
+# `version.workspace = true` 继承）；scripts/version-guard.mjs 是这条规则的守卫。
+# 语义化 `<major>.<minor>.<patch>[-rc.N]`；tag 形态为 v<version>，由 CI 守卫。
+# 注意：构建元数据（+g<sha>）不写在这里 —— 它由 build.rs 在运行时拼接。
+[workspace.package]
+version = "0.4.6"
+
+# ── Release profile (E10-d) ──────────────────────────────────────────────────
+# Size/performance hardening for shipped binaries. Measured, not guessed: see
+# dev-docs/blitzkrieg/MIGRATION_LOG.md §49 (internal) for the before/after numbers.
+[profile.release]
+opt-level = 3
+# Whole-program LTO + a single codegen unit: the two settings that actually
+# matter for both throughput and size, at the cost of a slower link.
+lto = "fat"
+codegen-units = 1
+# Keeps the symbol table but drops DWARF debug info. Deliberately NOT `true`:
+# `strip = true` (== strip=symbols) removes symbols too, so a release-mode panic
+# backtrace comes out EMPTY — verified on a minimal repro, not assumed. Measured
+# cost of keeping symbols: 9.56 MB vs 8.07 MB (+1.49 MB, +18%) on the core
+# binary. On a trading core, being able to name the panicking frame is worth it.
+strip = "debuginfo"
+# EXPLICITLY NOT `panic = "abort"`, despite it being the usual size lever.
+# A panicking user-authored strategy variant must not take down the live engine,
+# and that guarantee is implemented with `catch_unwind` — which `panic = "abort"`
+# makes unable to catch. Two layers exist (strategies/shadow_twin.rs:277 swallows
+# the twin's own panic; shadow_evolution/mod.rs:327 quarantines a panicking
+# variant), and abort would void BOTH: one panic would terminate the core
+# mid-session with open positions orphaned. The size win is not worth it —
+# strip+lto already puts us 5x under the 50 MB target. See DECISIONS_PENDING
+# D-20. Stated explicitly so nobody re-adds it by reflex.
+panic = "unwind"
+
+[workspace.dependencies]
+rust_decimal = "1"
+rust_decimal_macros = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = "1"
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["events"] }
+libc = "0.2"

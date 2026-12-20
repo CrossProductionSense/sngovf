@@ -1,0 +1,4 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# single-source baseline — existing frontend SSOT debt (#129).
+# One hit per line: <src-relative path>:<line>:<rule>
+# This file is debt, not a licence. New hits fail the gate; retire a line when the page is converted.

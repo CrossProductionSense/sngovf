@@ -1,0 +1,445 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! MarketRegime evaluation (E16 / #98, extended with P1-3 out-of-sample split
+//! accuracy and confidence-gated abstention metrics).
+//!
+//! This is an offline tool: it never builds a `Core`, never trades, and never
+//! writes to the archive.
+
+use crate::data_source::{DataSource, open_replay_all};
+use crate::engine::DataEvent;
+use blitzkrieg_market_api::net::now_ms;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use strategy_logic::market_regime::{
+    MarketRegime, MarketRegimeConfig, Regime, classify_window, classify_window_with_confidence,
+};
+
+/// Knobs of one evaluation run.
+#[derive(Debug, Clone)]
+pub struct RegimeEvalArgs {
+    /// Evaluate exactly this token instead of the most-active default.
+    pub token: Option<String>,
+    /// How many of the most active tokens to evaluate (default 3).
+    pub max_tokens: usize,
+    /// The labelling rule + machine configuration (shared).
+    pub config: MarketRegimeConfig,
+}
+
+struct TokenRun {
+    machine: MarketRegime,
+    first_ms: Option<i64>,
+    window_idx: i64,
+    window_samples: Vec<(i64, Decimal)>,
+    from_ms: i64,
+    to_ms: i64,
+    samples_total: u64,
+    rows: Vec<Value>,
+}
+
+/// Mid price of one book/top event, `None` when the side is empty or stale.
+fn mid_of(ev: &DataEvent) -> Option<(String, i64, Decimal)> {
+    let two = Decimal::from(2);
+    match ev {
+        DataEvent::TopOfBook {
+            token_id,
+            best_bid: Some(bb),
+            best_ask: Some(ba),
+            now_ms,
+        } => Some((token_id.clone(), *now_ms, (*bb + *ba) / two)),
+        DataEvent::Book {
+            token_id,
+            bids,
+            asks,
+            now_ms,
+        } => {
+            let bb = bids.iter().map(|(p, _)| p).max().copied()?;
+            let ba = asks.iter().map(|(p, _)| p).min().copied()?;
+            Some((token_id.clone(), *now_ms, (bb + ba) / two))
+        }
+        _ => None,
+    }
+}
+
+/// Run the evaluation over `archive` (plus its rotated segments, like a
+/// backtest replay does). Returns the report as JSON (also the markdown
+/// renderer in [`render_markdown`]).
+pub fn run_eval(archive: &Path, args: &RegimeEvalArgs) -> Result<Value, String> {
+    let path_str = archive
+        .to_str()
+        .ok_or_else(|| "archive path is not valid UTF-8".to_string())?;
+    let mut src = open_replay_all(path_str)?;
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    while let Some(te) = src.next_event() {
+        let token = match &te.event {
+            DataEvent::TopOfBook { token_id, .. } | DataEvent::Book { token_id, .. } => {
+                token_id.clone()
+            }
+            _ => continue,
+        };
+        *counts.entry(token).or_default() += 1;
+    }
+    let targets: Vec<String> = match &args.token {
+        Some(t) => vec![t.clone()],
+        None => {
+            let mut ranked: Vec<(String, u64)> = counts.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            ranked
+                .into_iter()
+                .take(args.max_tokens.max(1))
+                .map(|(t, _)| t)
+                .collect()
+        }
+    };
+    if targets.is_empty() {
+        return Err("archive carries no book/top events — nothing to evaluate".to_string());
+    }
+
+    let mut src = open_replay_all(path_str)?;
+    let mut runs: HashMap<String, TokenRun> = targets
+        .iter()
+        .map(|t| {
+            (
+                t.clone(),
+                TokenRun {
+                    machine: MarketRegime::new(args.config.clone()),
+                    first_ms: None,
+                    window_idx: 0,
+                    window_samples: Vec::new(),
+                    from_ms: 0,
+                    to_ms: 0,
+                    samples_total: 0,
+                    rows: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    while let Some(te) = src.next_event() {
+        let Some((token, now_ms, mid)) = mid_of(&te.event) else {
+            continue;
+        };
+        let Some(run) = runs.get_mut(&token) else {
+            continue;
+        };
+        run.samples_total += 1;
+        if run.first_ms.is_none() {
+            run.first_ms = Some(now_ms);
+            run.from_ms = now_ms;
+        }
+        let first = run.first_ms.unwrap_or(now_ms);
+        let idx = (now_ms - first) / args.config.window_ms.max(1);
+        if idx > run.window_idx {
+            finalize_window(run, &args.config, run.window_idx);
+            run.window_idx = idx;
+        }
+        run.to_ms = now_ms;
+        run.window_samples.push((now_ms, mid));
+        run.machine.on_price(now_ms, mid);
+    }
+    for run in runs.values_mut() {
+        finalize_window(run, &args.config, run.window_idx);
+    }
+
+    // ── accuracy over the pooled labelled set ───────────────────────────────
+    let mut agree = 0u64;
+    let mut total = 0u64;
+    let mut gated_total = 0u64;
+    let mut gated_agree = 0u64;
+    let mut abstained_windows = 0u64;
+    let mut by_label: HashMap<String, [u64; 2]> = HashMap::new();
+    let mut confusion: HashMap<String, u64> = HashMap::new();
+    let mut window_rows: Vec<Value> = Vec::new();
+    for (token, run) in &runs {
+        for row in &run.rows {
+            let mut row = row.clone();
+            row["token"] = json!(token);
+            let label = row["label"].as_str().unwrap_or("range").to_string();
+            let machine = row["machine"].as_str().unwrap_or("range").to_string();
+            let gated_machine = row["gatedMachine"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string();
+            let allows_entry = row["allowsEntry"].as_bool().unwrap_or(false);
+            window_rows.push(row);
+            total += 1;
+            let hit = label == machine;
+            if hit {
+                agree += 1;
+            }
+            if allows_entry {
+                gated_total += 1;
+                if label == gated_machine {
+                    gated_agree += 1;
+                }
+            } else {
+                abstained_windows += 1;
+            }
+            let slot = by_label.entry(label.clone()).or_default();
+            slot[0] += 1;
+            if hit {
+                slot[1] += 1;
+            }
+            *confusion.entry(format!("{label}->{machine}")).or_default() += 1;
+        }
+    }
+    let accuracy_pct = if total > 0 {
+        (agree as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+    let gated_accuracy_pct: Option<f64> =
+        (gated_total > 0).then(|| (gated_agree as f64 / gated_total as f64) * 100.0);
+    let by_label_json = json!(
+        by_label
+            .into_iter()
+            .map(|(label, [n, a])| (
+                label,
+                json!({
+                    "windows": n,
+                    "agree": a,
+                    "recallPct": if n > 0 { (a as f64 / n as f64) * 100.0 } else { 0.0 },
+                })
+            ))
+            .collect::<HashMap<String, Value>>()
+    );
+    window_rows.sort_by_key(|r| {
+        (
+            r["token"].as_str().unwrap_or("").to_string(),
+            r["fromMs"].as_i64().unwrap_or(0),
+        )
+    });
+
+    // P1-3: chronological 50/50 in-sample vs out-of-sample split accuracy.
+    // Returns null ("unknown") when a split carries 0 windows.
+    let mut chrono_rows: Vec<&Value> = window_rows.iter().collect();
+    chrono_rows.sort_by_key(|r| r["fromMs"].as_i64().unwrap_or(0));
+    let split_idx = chrono_rows.len() / 2;
+    let (in_slice, out_slice) = chrono_rows.split_at(split_idx);
+    let in_sample_windows = in_slice.len() as u64;
+    let in_sample_agree = in_slice
+        .iter()
+        .filter(|r| r["label"] == r["machine"])
+        .count() as u64;
+    let in_sample_accuracy_pct: Option<f64> = (in_sample_windows > 0)
+        .then(|| (in_sample_agree as f64 / in_sample_windows as f64) * 100.0);
+    let out_of_sample_windows = out_slice.len() as u64;
+    let out_of_sample_agree = out_slice
+        .iter()
+        .filter(|r| r["label"] == r["machine"])
+        .count() as u64;
+    let out_of_sample_accuracy_pct: Option<f64> = (out_of_sample_windows > 0)
+        .then(|| (out_of_sample_agree as f64 / out_of_sample_windows as f64) * 100.0);
+
+    let mut token_summaries = Vec::new();
+    for token in &targets {
+        let run = &runs[token];
+        let token_total = run.rows.len() as u64;
+        let token_agree = run
+            .rows
+            .iter()
+            .filter(|r| r["label"] == r["machine"])
+            .count() as u64;
+        token_summaries.push(json!({
+            "token": token,
+            "samples": run.samples_total,
+            "windows": token_total,
+            "fromMs": run.from_ms,
+            "toMs": run.to_ms,
+            "agree": token_agree,
+            "accuracyPct": if token_total > 0 { (token_agree as f64 / token_total as f64) * 100.0 } else { 0.0 },
+        }));
+    }
+
+    Ok(json!({
+        "generatedAtMs": now_ms(),
+        "archive": path_str,
+        "protocol": {
+            "windowMs": args.config.window_ms,
+            "trendNetTicks": args.config.trend_net_ticks.to_string(),
+            "trendMinEfficiency": args.config.trend_min_efficiency.to_string(),
+            "volatileMadTicks": args.config.volatile_mad_ticks.to_string(),
+            "confirmations": args.config.confirmations,
+            "minSamples": args.config.min_samples,
+            "minConfidence": args.config.min_confidence.to_string(),
+            "note": "ground truth = offline classify_window over each full window; machine = online ring estimator with confirmation hysteresis; gatedMachine = fail-closed Unknown below minConfidence/minSamples or mid-transition",
+        },
+        "evaluated": token_summaries,
+        "accuracy": {
+            "windows": total,
+            "agree": agree,
+            "accuracyPct": accuracy_pct,
+            "pass80": accuracy_pct >= 80.0,
+            "inSampleWindows": in_sample_windows,
+            "inSampleAccuracyPct": in_sample_accuracy_pct,
+            "outOfSampleWindows": out_of_sample_windows,
+            "outOfSampleAccuracyPct": out_of_sample_accuracy_pct,
+            "gatedWindows": gated_total,
+            "gatedAgree": gated_agree,
+            "gatedAccuracyPct": gated_accuracy_pct,
+            "abstainedWindows": abstained_windows,
+            "byGtLabel": by_label_json,
+            "confusion": confusion,
+        },
+        "windows": window_rows,
+    }))
+}
+
+/// Cut the accumulated samples into one labelled window row and reset.
+fn finalize_window(run: &mut TokenRun, config: &MarketRegimeConfig, idx: i64) {
+    if run.window_samples.is_empty() {
+        return;
+    }
+    let (label, stats) = classify_window(&run.window_samples, config);
+    let gt_gated = classify_window_with_confidence(&run.window_samples, config);
+    let machine_assessment = run.machine.assessment();
+    let from_ms = run.window_samples[0].0;
+    let to_ms = run.window_samples[run.window_samples.len() - 1].0;
+    run.rows.push(json!({
+        "idx": idx,
+        "fromMs": from_ms,
+        "toMs": to_ms,
+        "samples": stats.samples,
+        "netTicks": stats.net_ticks.to_string(),
+        "efficiency": stats.efficiency.to_string(),
+        "madTicks": stats.mad_ticks.to_string(),
+        "label": label.as_str(),
+        "gatedLabel": gt_gated.regime.as_str(),
+        "machine": run.machine.state().as_str(),
+        "gatedMachine": machine_assessment.regime.as_str(),
+        "confidence": machine_assessment.confidence.to_f64().unwrap_or(0.0),
+        "allowsEntry": machine_assessment.allows_entry && machine_assessment.regime != Regime::Unknown,
+    }));
+    run.window_samples.clear();
+}
+
+/// Human-readable verdict for the operator (stdout + .md file).
+pub fn render_markdown(report: &Value) -> String {
+    let acc = &report["accuracy"];
+    let fmt_opt_pct = |v: &Value| {
+        v.as_f64()
+            .map(|p| format!("{p:.2}%"))
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let mut md = String::new();
+    md.push_str("# MarketRegime evaluation\n\n");
+    md.push_str(&format!(
+        "Archive: `{}` · windows {} · agree {} · **accuracy {:.2}%** (pass ≥80: {}) · in-sample {} · out-of-sample {} · gated {} (abstained {})\n\n",
+        report["archive"].as_str().unwrap_or("?"),
+        acc["windows"],
+        acc["agree"],
+        acc["accuracyPct"].as_f64().unwrap_or(0.0),
+        acc["pass80"].as_bool().unwrap_or(false),
+        fmt_opt_pct(&acc["inSampleAccuracyPct"]),
+        fmt_opt_pct(&acc["outOfSampleAccuracyPct"]),
+        fmt_opt_pct(&acc["gatedAccuracyPct"]),
+        acc["abstainedWindows"].as_u64().unwrap_or(0),
+    ));
+    md.push_str(
+        "## Evaluated tokens\n\n| token | samples | windows | accuracy % |\n|---|---|---|---|\n",
+    );
+    if let Some(rows) = report["evaluated"].as_array() {
+        for r in rows {
+            md.push_str(&format!(
+                "| `{}` | {} | {} | {:.2} |\n",
+                r["token"].as_str().unwrap_or("?"),
+                r["samples"],
+                r["windows"],
+                r["accuracyPct"].as_f64().unwrap_or(0.0),
+            ));
+        }
+    }
+    md.push_str("\n## Recall by ground-truth label\n\n| gt label | windows | agree | recall % |\n|---|---|---|---|\n");
+    if let Some(obj) = acc["byGtLabel"].as_object() {
+        for (label, v) in obj {
+            md.push_str(&format!(
+                "| {} | {} | {} | {:.2} |\n",
+                label,
+                v["windows"],
+                v["agree"],
+                v["recallPct"].as_f64().unwrap_or(0.0),
+            ));
+        }
+    }
+    md.push_str("\n## Confusion (gt → machine)\n\n");
+    if let Some(obj) = acc["confusion"].as_object() {
+        let mut pairs: Vec<(&String, &Value)> = obj.iter().collect();
+        pairs.sort_by_key(|(k, _)| (*k).clone());
+        for (pair, n) in pairs {
+            md.push_str(&format!("- `{pair}`: {}\n", n.as_u64().unwrap_or(0)));
+        }
+    }
+    md.push_str("\nData boundary: the labelled set is this archive only (the frozen corpus is 0.75 days — the 30-day premise of #97 does not hold), and dry-mode economics do not enter regime labels. Accuracy here is online-vs-offline agreement, not a live forecast.\n");
+    md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::io::Write;
+
+    /// A synthetic archive with three clean phases (rise → flat → ±2-tick
+    /// chop) must be labelled exactly by the machine once its confirmation
+    /// hysteresis settles, and report out-of-sample split + gated accuracy.
+    #[test]
+    fn synthetic_archive_labels_clean_phases() {
+        let dir = std::env::temp_dir().join(format!("bkregime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        let t0 = 1_700_000_000_000i64;
+        for i in 0..60 {
+            let line = json!({"at": t0 + i * 1_000, "k": "top", "t": "tok",
+                "bb": (dec!(0.40) + Decimal::from(i) * strategy_logic::market_regime::PRICE_TICK).to_string(),
+                "ba": (dec!(0.41) + Decimal::from(i) * strategy_logic::market_regime::PRICE_TICK).to_string()});
+            writeln!(f, "{line}").unwrap();
+        }
+        for i in 0..60 {
+            let line = json!({"at": t0 + 60_000 + i * 1_000, "k": "top", "t": "tok",
+                "bb": "0.99", "ba": "1.00"});
+            writeln!(f, "{line}").unwrap();
+        }
+        for i in 0..60 {
+            let p = if i % 2 == 0 { dec!(0.40) } else { dec!(0.42) };
+            let line = json!({"at": t0 + 120_000 + i * 1_000, "k": "top", "t": "tok",
+                "bb": p.to_string(), "ba": (p + dec!(0.01)).to_string()});
+            writeln!(f, "{line}").unwrap();
+        }
+        drop(f);
+        let args = RegimeEvalArgs {
+            token: Some("tok".into()),
+            max_tokens: 1,
+            config: MarketRegimeConfig {
+                window_ms: 60_000,
+                confirmations: 1,
+                ..MarketRegimeConfig::default()
+            },
+        };
+        let report = run_eval(&path, &args).unwrap();
+        let windows = report["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 3, "one window per phase: {report}");
+        assert_eq!(windows[0]["label"], "trendUp");
+        assert_eq!(windows[1]["label"], "range");
+        assert_eq!(windows[2]["label"], "volatile");
+        let acc = report["accuracy"]["accuracyPct"].as_f64().unwrap();
+        assert!(acc >= 80.0, "clean phases must agree, got {acc}");
+        assert_eq!(report["accuracy"]["pass80"], true);
+        // P1-3: out-of-sample split & confidence-gated metrics are populated.
+        assert_eq!(report["accuracy"]["inSampleWindows"], 1);
+        assert_eq!(report["accuracy"]["outOfSampleWindows"], 2);
+        assert!(
+            report["accuracy"]["outOfSampleAccuracyPct"]
+                .as_f64()
+                .unwrap()
+                >= 80.0
+        );
+        assert_eq!(report["accuracy"]["gatedWindows"], 3);
+        assert_eq!(report["accuracy"]["abstainedWindows"], 0);
+        let md = render_markdown(&report);
+        assert!(md.contains("out-of-sample"));
+        assert!(md.contains("abstained"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

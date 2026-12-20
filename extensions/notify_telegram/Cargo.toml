@@ -1,0 +1,11 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "blitzkrieg-notify-telegram"
+version.workspace = true
+edition = "2024"
+description = "Official Telegram Bot notification plugin for BlitzkriegBot (built on teloxide-core)."
+
+[dependencies]
+blitzkrieg-bk-contract = { path = "../../core/bk_contract" }
+teloxide-core = { version = "0.13", default-features = false, features = ["rustls"] }
+url = "2"

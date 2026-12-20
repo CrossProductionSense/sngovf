@@ -1,0 +1,14 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "blitzkrieg-build-info"
+version.workspace = true # part of the product — inherits the workspace version
+edition = "2021"
+publish = false
+description = "The one runtime spelling of the build provenance stamped by build.rs."
+
+[lib]
+name = "blitzkrieg_build_info"
+path = "src/lib.rs"
+
+[build-dependencies]
+blitzkrieg-build-support = { path = "../build_support" }

@@ -1,0 +1,151 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! `data/runtime/config.json` — the runtime settings file holding ONE live
+//! cell: the market-plugin override (`marketPlugin`). The WebUI writes it
+//! through `market.plugin.set` (via `persist_market_plugin_to`); the boot
+//! resolution and the `market.plugin.get` readout read it back (via
+//! `load_market_plugin_from`). Same model as `data/update/state.json`: a small
+//! durable JSON doc that survives restarts. It outranks the
+//! first-registered fallback but never an explicit `--market-plugin` or the
+//! accounts' venue bindings.
+//!
+//! The file's other historical cell — the round-duration override — is
+//! retired: `round_duration.set` persists per-account to SQLite
+//! (`account_settings`, key `round.duration_sec`) and boot reads it back
+//! from there, never from this file.
+//!
+//! Next-session semantics by construction: a write to this file cannot move
+//! the running session's feed/discovery/executor — they were all built
+//! around the plugin choice at ITS boot (the same reason the retired round
+//! grid could not move: the grid is a coordinate system — `round_slot` is a
+//! UTC grid index derived with the session's duration — and live
+//! positions/orders were slotted under the old length).
+
+use crate::model::CoreError;
+use crate::store::StoreApi;
+
+/// The market-plugin cell the boot resolution reads back. issue #47:
+/// 读取来自 SQLite `kernel_meta.runtime_config_json`（通过 `StoreApi`），
+/// 不再读文件。调用方负责把名字同 `MarketPluginRegistry::names()` 做
+/// 注册表校验；本层只报告 cell 里存了什么。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketPluginCell {
+    pub plugin: String,
+}
+
+pub fn load_market_plugin_from(
+    store: &dyn StoreApi,
+) -> Result<Option<MarketPluginCell>, CoreError> {
+    match store.load_market_plugin()? {
+        Some(plugin) => Ok(Some(MarketPluginCell { plugin })),
+        None => Ok(None),
+    }
+}
+
+/// Write (or clear) the persisted market-plugin choice. issue #47:
+/// config.json 直写替换为 SQLite persist 路径 —— 通过 `StoreApi` 落
+/// `kernel_meta.runtime_config_json`，不再触碰文件系统。
+pub fn persist_market_plugin_to(
+    store: &dyn StoreApi,
+    plugin: Option<&str>,
+    _actor: &str,
+    _now_ms: i64,
+) -> Result<(), CoreError> {
+    store.save_market_plugin(plugin)
+}
+
+/// #458: append one JSONL record for a manual, destructive operation
+/// (`system.reset_trading`; #456's force-close rides the same file). The
+/// manual-ops audit is the ONLY trace a reset leaves — the wiped records are
+/// gone — so a write failure is an ERROR, not a warn-and-continue: an
+/// unaudited reset must fail loudly (the caller surfaces it as a refusal).
+///
+/// Path convention: the config carries the explicit path (production
+/// `data/audit/manual-ops.jsonl`); the config also has `manual_ops_audit_path`
+/// in the shape of the other audit paths. Appending to an existing file is the
+/// whole model — audit streams are append-only, never cleared by anything.
+pub fn append_manual_op(path: &std::path::Path, record: &serde_json::Value) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let line = serde_json::to_string(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Count non-empty lines of a JSONL record file — the pre-reset summary's
+/// "how much is about to be deleted" figure. A missing file counts as 0.
+pub fn count_jsonl_lines(path: &std::path::Path) -> u64 {
+    std::fs::read_to_string(path)
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SqliteStore;
+    use std::path::PathBuf;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bk-runtime-cfg-{name}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn store_at(p: &std::path::Path) -> SqliteStore {
+        SqliteStore::open(p).expect("test store opens")
+    }
+
+    #[test]
+    fn manual_ops_appends_and_counts_lines() {
+        let d = tmpdir("manualops");
+        let p = d.join("audit").join("manual-ops.jsonl");
+        append_manual_op(&p, &serde_json::json!({ "op": "reset" })).unwrap();
+        append_manual_op(&p, &serde_json::json!({ "op": "force_close" })).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().all(|l| l.starts_with('{')));
+        assert_eq!(count_jsonl_lines(&p), 2);
+        // A missing file counts as 0, not an error.
+        assert_eq!(count_jsonl_lines(&d.join("nope.jsonl")), 0);
+    }
+
+    #[test]
+    fn the_market_plugin_cell_round_trips() {
+        let d = tmpdir("mktrip");
+        let p = d.join("config.json");
+        let store = store_at(&p);
+        persist_market_plugin_to(&store, Some("kalshi"), "uid:test", 1_000).unwrap();
+        assert_eq!(
+            load_market_plugin_from(&store).unwrap(),
+            Some(MarketPluginCell {
+                plugin: "kalshi".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_or_whitespace_plugin_name_loads_as_none() {
+        let d = tmpdir("blankplugin");
+        let p = d.join("config.json");
+        let store = store_at(&p);
+        persist_market_plugin_to(&store, Some("   "), "uid:test", 1_000).unwrap();
+        assert_eq!(load_market_plugin_from(&store).unwrap(), None);
+    }
+
+    #[test]
+    fn a_missing_file_yields_no_plugin_cell() {
+        let d = tmpdir("noplugin");
+        let p = d.join("config.json");
+        let store = store_at(&p);
+        assert_eq!(load_market_plugin_from(&store).unwrap(), None);
+    }
+}

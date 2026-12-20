@@ -1,0 +1,138 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "blitzkrieg-core"
+version.workspace = true
+edition = "2024"
+description = "Blitzkrieg Quant Core: market-agnostic trading core (strategy engine, OME, risk, ledger, market data, execution). Node/UI is a shell over this. Since #841 this crate links NO concrete market plugin — the `blitzkrieg-core` binary lives in the composition root (core/blitzkrieg_launcher)."
+
+[lib]
+name = "blitzkrieg_core"
+path = "src/lib.rs"
+
+[features]
+# The core itself is market-agnostic — including the composition: the market
+# plugins are linked and registered ONLY by the composition root
+# (core/blitzkrieg_launcher, #841), which receives `MarketPluginRegistry`
+# filling into `ipc::server::run`. `--market-plugin` still picks operative
+# venues at runtime.
+default = ["strategy-loading", "account-precision"]
+# Dynamic user-layer strategy loading (shared libraries). On by default since
+# E7 (#38): the external v2 strategy interface is the SAME full contract as an
+# in-tree strategy, and CI builds/drives a real cdylib. Exclude with
+# `--no-default-features`.
+strategy-loading = ["dep:libloading"]
+# E17 accounting-precision gate. Enables the exhaustive maker/taker × partial-fill
+# matrix and the dry/live ledger-parity harness (`cargo test --features
+# account-precision`, one of the plan's gates). On by default so a plain
+# `cargo test` exercises it too — the gate cannot silently stop running.
+account-precision = []
+# Exposes test_support adapters and the blunt test mutators (positions_mut/
+# accounts_mut/config_mut/risk_config_mut/ledger_mut) to integration tests.
+# NOT in default (#825): the shipped library never carries the test seams —
+# a plain build cannot reach them — and test targets opt in explicitly
+# (CI test/clippy runs pass `--features blitzkrieg-core/test-support`).
+test-support = []
+
+[dependencies]
+# Build provenance (VERSIONING.md §3.4): the one runtime spelling of what
+# build.rs stamps, shared with the launcher so the two cannot disagree.
+blitzkrieg-build-info = { path = "../build_info" }
+# Update check (VERSIONING.md §7.3): both are already in the dependency tree
+# (reqwest via the market extension, semver transitively) — direct use adds no
+# new tree, only a named edge (P26). rustls-only, no default features.
+# #841: the `json` feature is named HERE now — it used to arrive transitively
+# through the market extensions the kernel used to link; the composition root
+# owns those edges today, and a feature that rides on a plugin's dependency
+# list is not a contract.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "json"] }
+# #355: bounded-concurrency metadata/price fetching (FuturesUnordered +
+# Semaphore polling) — 28k conditions would take 10+ hours serially.
+# Already in the dependency tree (reqwest/tokio peers); this names the edge.
+futures-util = "0.3"
+semver = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# File-based configuration (KI-11 / D-1): `user_layer/configs/*.toml` is a real
+# config source, resolved as CLI > env > TOML > default. The 1.x line's parser and
+# datetime deps are already in the lock file, so this adds no new transitive tree.
+toml = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rust_decimal = "1"
+rust_decimal_macros = "1"
+libloading = { version = "0.8", optional = true }
+# Frozen C ABI for user-layer dynamic strategies (path dep; rlib+cdylib).
+blitzkrieg-strategy-api = { path = "../../user_layer/strategy_api" }
+# E30 (#336): the Lua 5.4 sandbox host. The mlua tree is already in
+# Cargo.lock (Wave 0 #329); this edge adds NO new package, only the named
+# path dependency the loader/adapter import (§6.4).
+blitzkrieg-lua-runtime = { path = "../../user_layer/lua_runtime" }
+# THE shared strategy reference implementation (PR-B): the three builtin
+# strategies' trackers/evaluators/knob tables live here, so the kernel wrapper
+# and every external cdylib run the same code and cannot drift.
+strategy-logic = { path = "../../user_layer/strategy_logic" }
+# Market-plugin contract (no internal deps): DTOs + the DataFeed/Discovery/
+# OrderExecutor traits + MarketHost. The core implements the host side here.
+blitzkrieg-market-api = { path = "../market_api" }
+# #648 C: the leaf data contract (DataEvent taxonomy + JSONL codec + replay
+# readers). The kernel consumes the stream through it; the definitions re-
+# exported from engine/model/data_source LIVE here — the kernel keeps only
+# re-exports, so the offline puller crate shares the identical contract.
+blitzkrieg-data-model = { path = "../data_model" }
+# #648 C: the #352 on-chain pull moved OUT of the kernel — this binary edge is
+# only the `--onchain-pull` dispatch (the operator entry point) and the IPC
+# pull jobs calling into the crate that owns the implementation. No pull logic
+# lives in the kernel any more.
+blitzkrieg-onchain-pull = { path = "../../extensions/onchain_pull" }
+async-trait = "0.1"
+# Lock-free atomic parameter swap for Shadow Evolution (strategy hot path).
+arc-swap = "1"
+# #351: the backtest report's per-run trade-list digest — two replays of the
+# same data must hash identically (reproducibility is a gate, not a hope).
+# Already in the dependency tree; this names the edge.
+sha2 = "0.10"
+# #1189: AES-256-GCM credential encryption (one random nonce per record),
+# the CSPRNG for those nonces, and base64 for the .env master key.
+aes-gcm = "0.11"
+rand = "0.9"
+base64 = "0.23"
+# #1189: the SQLite store (db) AND the one-shot legacy importer (db_import).
+# `bundled` compiles SQLite from source, so the binary carries its own
+# engine and needs no system libsqlite (issue §6).
+rusqlite = { version = "0.42", default-features = false, features = ["bundled", "cache"] }
+
+# statvfs for the archive's free-space guard (unix only).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+rust_decimal_macros = "1"
+# Issue #842 lane A: the #236 core→UI seam dev-dependency
+# (`blitzkrieg-ui-kit` + tests/engine_stats_view_seam.rs) is GONE. The
+# producer/consumer contract is now pinned contract-side: the engine.stats
+# payload shape is golden-frozen (tests/schema_family_golden.rs family 23 +
+# tests/engine_stats_wire.rs, which freezes the REAL dry-core payload), and the
+# ui_kit shared-fixture test (ui/ui_kit/tests/engine_stats_fixture.rs) proves
+# the UI view deserializes that same JSON — with no core→UI edge in either
+# graph (A1/A2 of the acceptance doc).
+# Shared deterministic algorithm used by the E7 in-tree-vs-dylib parity harness
+# (tests/foreign_parity.rs). Dev-only: never linked into the shipped library.
+parity-logic = { path = "../../user_layer/parity_logic" }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+# E14 hot-path micro-benchmarks (benches/hot_path.rs). Dev-only: the shipped
+# library never links criterion.
+criterion = "0.5"
+# E14 memory accounting: allocation totals/peak for the hot path, exercised
+# only from the dev harness (tests/dhat_profile.rs) — never shipped.
+dhat = "0.3"
+
+[[bench]]
+name = "hot_path"
+harness = false
+# The bench imports `strategies::test_support` (hosted adapters), which is
+# gated behind the opt-in `test-support` feature — without this line
+# `cargo clippy --all-targets` compiles the bench without the feature and
+# fails on the unresolved import (issue #1199 CI red).
+required-features = ["test-support"]

@@ -1,0 +1,192 @@
+<script setup lang="ts">
+/**
+ * 设置 · 版本与更新 —— 内核自述的版本/构建来源（system.version）+ 更新三态
+ * 徽章 + 检查更新 / 自动更新 / 暂存下载（issue 379）。
+ * 三态读法只有一份（lib/version.ts）：null = 未检查，绝不画成「已是最新」。
+ */
+import { computed } from 'vue'
+import { storeToRefs } from 'pinia'
+import { RefreshCw, Tag } from 'lucide-vue-next'
+import { type StageState } from '@/api/client'
+import { revisionText, versionBadge, stageDependencyHint } from '@/lib/version'
+import { usePanelStore } from '@/stores/panel'
+import { useVersionUpdateStore } from '@/stores/version-update'
+import { dateTime } from '@/lib/format'
+import Card from '@/components/ui/card/Card.vue'
+import CardHeader from '@/components/ui/card/CardHeader.vue'
+import Badge from '@/components/ui/badge/Badge.vue'
+import Button from '@/components/ui/button/Button.vue'
+import Switch from '@/components/ui/switch/Switch.vue'
+import AlertBanner from '@/components/ui/alert/AlertBanner.vue'
+
+const store = usePanelStore()
+
+// ── 版本与更新 ──────────────────────────────────────────────────────────────
+// 数据来自 snapshot 轮询里的 systemVersion（内核自述，非本地猜测）。
+// 三态读法只有一份（lib/version.ts）：null = 未检查，绝不画成「已是最新」。
+const version = computed(() => store.snapshot?.systemVersion ?? null)
+const versionBadgeView = computed(() => versionBadge(version.value))
+
+// In-flight check / stage polls live in the version-update store so leaving
+// the tab does not drop the busy state or open a second 1.5s loop (issue 129).
+const upd = useVersionUpdateStore()
+const { versionErr, checkBusy, stageBusy, stageErr } = storeToRefs(upd)
+const { checkNow, toggleAutoUpdate, toggleUpdateCheck, configure, stageNow } = upd
+
+// 暂存状态（issue 379）同样来自 snapshot 轮询：旧内核是 null，明说「不支持暂存」。
+const stage = computed(() => store.snapshot?.stageState ?? null)
+
+/** 暂存相位的徽章视图：idle/downloading/staged/failed 各自可分辨，绝不塌缩。 */
+const stageBadgeView = computed(() => {
+  const ph = (stage.value as StageState | null)?.phase
+  if (ph === 'staged') return { text: '已暂存，重启可应用', variant: 'up' as const }
+  if (ph === 'downloading') return { text: '下载中…', variant: 'default' as const }
+  if (ph === 'failed') return { text: '暂存失败', variant: 'down' as const }
+  return null
+})
+
+</script>
+
+<template>
+  <div>
+    <!-- ── 版本与更新 ──────────────────────────────────────────────────── -->
+    <Card>
+      <CardHeader label="版本与更新">
+        <template #title>
+          <Tag class="size-4 text-faint-fg" />
+        </template>
+        <template #action>
+          <Badge v-if="versionBadgeView" :variant="versionBadgeView.variant" dot>{{ versionBadgeView.text }}</Badge>
+          <Badge v-else variant="default" dot>不可用</Badge>
+        </template>
+      </CardHeader>
+
+      <p class="text-[11.5px] leading-snug text-muted-fg">
+        版本是<strong>正在运行</strong>的内核自述的（system.version），与磁盘上安装的是哪一版不是一回事 ——
+        分别可问：<code>blitzkrieg version</code>（磁盘）/ <code>blitzkrieg version --core</code>（运行中）。
+      </p>
+
+      <!--
+        旧内核不认识 system.version：说「不认识」，不画一个空版本号（§5.6）。
+        这条与 net.check 的「空报告不算通过」是同一条诚实规则。
+      -->
+      <AlertBanner v-if="!version && !versionErr" class="mt-3" tone="info">正在读取内核版本…</AlertBanner>
+      <AlertBanner v-else-if="!version" class="mt-3" tone="warn">
+        这个内核不认识 system.version（{{ versionErr ?? '内核离线或版本过旧' }}）。版本信息不可用。
+      </AlertBanner>
+
+      <template v-else>
+        <div class="mt-3 grid gap-x-6 gap-y-2 text-[12px] sm:grid-cols-2">
+          <div class="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+            <span class="text-faint-fg shrink-0">版本</span>
+            <span class="font-mono">{{ version.version }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+            <span class="text-faint-fg shrink-0">修订号</span>
+            <span class="font-mono">
+              {{ revisionText(version.gitHash) }}
+              <span v-if="version.gitDirty" class="text-primary">dirty</span>
+              <span v-else class="text-faint-fg shrink-0">clean</span>
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+            <span class="text-faint-fg shrink-0">构建时间</span>
+            <span class="font-mono">{{ version.buildDate }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+            <span class="text-faint-fg shrink-0">目标平台</span>
+            <span class="font-mono">{{ version.target }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+            <span class="text-faint-fg shrink-0">上次检查</span>
+            <span class="num">{{ version.lastCheckMs ? dateTime(version.lastCheckMs) : '—' }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+            <span class="text-faint-fg shrink-0">出网检查（更新检查）</span>
+            <!-- 排列顺序（2026-10 操作者指正，修正此前误读）：Badge 在前、
+                 Switch 在后贴行右缘 —— 组件原样保留（Switch 还是 Switch、
+                 Badge 还是 Badge），只对调这一行的控件顺序；语义/取值/写路径
+                 不动（checkEnabled → system.update.configure）。 -->
+            <span class="flex items-center gap-2">
+              <Badge :variant="version.checkEnabled ? 'up' : 'default'">
+                {{ version.checkEnabled ? '已允许' : '已关闭' }}
+              </Badge>
+              <Switch
+                :model-value="version.checkEnabled"
+                :title="version.checkEnabled ? '关闭出网检查（内核将一个包都不发）' : '允许内核检查发布更新'"
+                @update:model-value="toggleUpdateCheck"
+              />
+            </span>
+          </div>
+        </div>
+
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="checkBusy || !version.checkEnabled"
+            :title="version.checkEnabled
+              ? '让内核询问一次发布源（后台执行，结果自动刷新）'
+              : '出网检查已关闭；用上方「出网检查」开关开启后此按钮才可用'"
+            @click="checkNow"
+          >
+            <RefreshCw class="size-3.5" />{{ checkBusy ? '检查中…' : '检查更新' }}
+          </Button>
+          <!-- issue 393 (④): the dependency chains live INLINE next to the buttons —
+               a hover tooltip is undiscoverable, and a grey button with no
+               visible "why" reads as a bug rather than the INV-3 promise. -->
+          <span v-if="!version.checkEnabled" class="text-[11px] leading-snug text-faint-fg">
+            检查已关闭：INV-3 —— 检查关闭时内核一个包都不发，这不是故障，是默认承诺。用上方开关开启。
+          </span>
+
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="stageBusy || !version.autoUpdate || version.updateAvailable !== true"
+            :title="!version.autoUpdate
+              ? '自动更新已关闭：开启后内核才可下载并校验发布资产到暂存目录（§7.5）'
+              : version.updateAvailable !== true
+                ? '先检查出更新，才有东西可暂存'
+                : '下载发布资产到 data/update/staging/ 并校验 SHA256；替换二进制由启动器在重启路径上完成'"
+            @click="stageNow"
+          >
+            <RefreshCw class="size-3.5" />{{ stageBusy ? '暂存中…' : '暂存下载' }}
+          </Button>
+          <span
+            v-if="!version.autoUpdate || version.updateAvailable !== true"
+            class="text-[11px] leading-snug text-faint-fg"
+          >
+            {{ stageDependencyHint(version) }}
+          </span>
+
+          <div class="ml-auto flex items-center gap-2">
+            <span class="text-[11px] text-faint-fg">自动更新（默认关闭；开启后安装由启动器校验执行，需重启内核生效）</span>
+            <Switch :model-value="version.autoUpdate" @update:model-value="toggleAutoUpdate" />
+          </div>
+        </div>
+
+        <!-- issue 379：暂存状态行：phase 是内核自己的词，四相各自可分辨 -->
+        <div v-if="stage" class="mt-2 flex items-center justify-between gap-3 border-b border-line pb-1.5 text-[12px]">
+          <span class="text-faint-fg shrink-0">暂存（data/update/staging/）</span>
+          <span class="flex items-center gap-2">
+            <Badge v-if="stageBadgeView" :variant="stageBadgeView.variant" dot>{{ stageBadgeView.text }}</Badge>
+            <Badge v-else variant="default" dot>未暂存</Badge>
+            <span v-if="stage.version" class="font-mono text-[11px] text-muted-fg">v{{ stage.version }}</span>
+            <span v-if="stage.stagedAtMs" class="num text-[11px] text-faint-fg">{{ dateTime(stage.stagedAtMs) }}</span>
+          </span>
+        </div>
+        <p v-if="stage?.detail" class="mt-1 text-[11px] leading-snug text-muted-fg">{{ stage.detail }}</p>
+        <p v-if="stageErr" class="mt-1 text-[11px] leading-snug text-down">{{ stageErr }}</p>
+        <p v-if="versionErr" class="mt-2 text-[11px] leading-snug text-down">{{ versionErr }}</p>
+        <!--
+          检查失败的原因，内核原话（lastCheckError）。此前失败只落 audit、
+          面板零渲染 —— 用户只看到「不可用/失败」，连「是网络断了还是限流」
+          都无法分辨。旧内核没有这个键 → 不渲染，维持原样。
+        -->
+        <p v-if="version?.lastCheckError" class="mt-1 text-[11px] leading-snug text-down">
+          上次检查失败：{{ version.lastCheckError }}
+        </p>
+      </template>
+    </Card>
+  </div>
+</template>

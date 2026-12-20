@@ -1,0 +1,82 @@
+{
+  "name": "late_drift_5m_maker",
+  "version": "0.1.0",
+  "api": "1.0",
+  "entry": "strategy.lua",
+  "sha256": "395f093177179751cb8f0ac818f950d933a971da8aaee5ac78a6a1d9e2d7de87",
+  "author": "BlitzkriegBot",
+  "description": "Low-Vol Steady-Drift Late-Mid 5m Maker: enters disciplined 0.62-0.82 odds in 45-135s window when 120s spot drift >= 8 bps, 30s realized range stays calm (<= 14 bps), and 10s spot is non-reversing.",
+  "holds_to_settlement": true,
+  "entry_maker": false,
+  "entry_maker_timeout_ms": 500,
+  "passive_reprice": true,
+  "gate_exemptions": {
+    "timing": true,
+    "momentum": true,
+    "timing_min_time_left_sec": 45
+  },
+  "tunables": {
+    "assets": {
+      "type": "string",
+      "default": "BTC,ETH,SOL,XRP"
+    },
+    "direction": {
+      "type": "string",
+      "default": "BOTH"
+    },
+    "min_px": {
+      "type": "decimal",
+      "default": "0.62",
+      "min": "0.50",
+      "max": "0.75"
+    },
+    "max_px": {
+      "type": "decimal",
+      "default": "0.82",
+      "min": "0.70",
+      "max": "0.88"
+    },
+    "min_time_left": {
+      "type": "int",
+      "default": "45",
+      "min": "30",
+      "max": "90"
+    },
+    "max_time_left": {
+      "type": "int",
+      "default": "135",
+      "min": "90",
+      "max": "200"
+    },
+    "min_drift_120s_bps": {
+      "type": "decimal",
+      "default": "8.0",
+      "min": "4.0",
+      "max": "20.0"
+    },
+    "max_range_30s_bps": {
+      "type": "decimal",
+      "default": "14.0",
+      "min": "6.0",
+      "max": "25.0"
+    },
+    "min_ret_10s_bps": {
+      "type": "decimal",
+      "default": "-1.0",
+      "min": "-5.0",
+      "max": "5.0"
+    },
+    "min_obi": {
+      "type": "decimal",
+      "default": "-0.15",
+      "min": "-0.50",
+      "max": "0.40"
+    },
+    "max_spread": {
+      "type": "decimal",
+      "default": "0.02",
+      "min": "0.01",
+      "max": "0.05"
+    }
+  }
+}
